@@ -29,6 +29,50 @@ interface StoredRecord {
   readonly nextAttemptAt: number;
 }
 
+/**
+ * One pending record as seen by a read-only snapshot. Deliberately NOT a `PersistentOutboxRecord`:
+ * no message body, payload, signature or gateway is exposed, only what an ownership or retry
+ * decision needs. The field names match the reconciliation module's `OutboxEntryView`, so entries
+ * can be passed to it as they are. There is no session ID: stored records never had one.
+ */
+export interface PersistentOutboxSnapshotRecord {
+  readonly messageId: string;
+  readonly rideId: string;
+  readonly originId: string;
+  readonly expiresAt: number;
+  readonly attempts: number;
+  readonly nextAttemptAt: number;
+}
+
+/**
+ * A complete, read-only enumeration of EVERY record the outbox holds: due now, waiting in retry
+ * backoff, and expired but not yet removed. It is a different shape from `due()` on purpose, so it
+ * cannot be mistaken for a due-only list.
+ *
+ * It is a point-in-time copy. Nothing about it is a lock: `revision` identifies the state it was
+ * taken from, and the outbox may change immediately afterwards (compare `outbox.revision`). On its
+ * own it does NOT prove that releasing an identity is safe.
+ */
+export interface PersistentOutboxSnapshot {
+  readonly kind: 'complete_outbox_snapshot';
+  /** `outbox.revision` when taken. Any later mutation makes the outbox's revision differ. */
+  readonly revision: number;
+  readonly records: readonly PersistentOutboxSnapshotRecord[];
+  /** Held records whose stored message could not be decoded. Normally 0; never silently omitted:
+   * `records.length + unreadable` is the outbox size at `revision`. */
+  readonly unreadable: number;
+}
+
+/**
+ * Selects records by their message's `originId`. Presence of this object is what makes a call
+ * scoped: `{ originId: undefined }` or an empty or non-string value selects NOTHING (fail closed)
+ * rather than falling back to an unscoped call. The origin is a local selector for records this
+ * device authored, not proof of any peer's identity. Requires a ride ID.
+ */
+export interface OutboxOriginScope {
+  readonly originId: string;
+}
+
 export type OutboxEnqueueResult =
   | { readonly accepted: true }
   | { readonly accepted: false; readonly reason: 'duplicate' | 'queue_full' | 'expired' | 'invalid' };
@@ -45,8 +89,19 @@ export interface PersistentOutbox {
     destinationGatewayId: string | undefined,
     now: number,
   ): Promise<OutboxEnqueueResult>;
-  due(now: number, rideId?: string): readonly PersistentOutboxRecord[];
-  nextAttemptAt(rideId?: string): number | undefined;
+  /**
+   * Records eligible for delivery at `now`. Optional `rideId` narrows to a ride. An `origin` scope
+   * (which requires `rideId`) narrows further to records whose message origin equals
+   * `origin.originId` exactly; a scope without a ride or with an unusable origin yields `[]`.
+   * Unscoped behaviour is unchanged. Ordering, backoff and TTL rules are the same either way.
+   */
+  due(now: number, rideId?: string, origin?: OutboxOriginScope): readonly PersistentOutboxRecord[];
+  /** Earliest `nextAttemptAt`, optionally for one ride and (scoped, as for `due`) one origin. */
+  nextAttemptAt(rideId?: string, origin?: OutboxOriginScope): number | undefined;
+  /** Complete read-only enumeration (see `PersistentOutboxSnapshot`). Mutates nothing. */
+  snapshot(): PersistentOutboxSnapshot;
+  /** Changes on every mutation of the held records; in memory only, never persisted. */
+  readonly revision: number;
   originIdForRide(rideId: string): string | undefined;
   recordAttempt(messageId: string, now: number): Promise<OutboxAttemptResult>;
   acknowledge(messageId: string): Promise<boolean>;
@@ -120,6 +175,22 @@ export function createPersistentOutbox({
 
   const records = new Map<string, StoredRecord>();
   let initialized = false;
+  let revision = 0;
+
+  /** The ride and origin match for a scoped call; unusable scopes match nothing (null). */
+  const scopeMatcher = (
+    rideId: string | undefined,
+    origin: OutboxOriginScope | undefined,
+  ): ((message: RideMessage) => boolean) | null => {
+    if (origin === undefined) {
+      return rideId === undefined ? () => true : message => message.rideId === rideId;
+    }
+    const originId = typeof origin === 'object' && origin !== null ? origin.originId : undefined;
+    if (typeof rideId !== 'string' || typeof originId !== 'string' || originId === '') {
+      return null;
+    }
+    return message => message.rideId === rideId && message.originId === originId;
+  };
 
   const persist = async (): Promise<void> => {
     await store.save(JSON.stringify([...records.values()]));
@@ -141,6 +212,7 @@ export function createPersistentOutbox({
   return {
     async initialize(now): Promise<{ recovered: number; corrupted: boolean }> {
       records.clear();
+      revision += 1;
       let corrupted = false;
       try {
         const serialized = await store.load();
@@ -168,6 +240,7 @@ export function createPersistentOutbox({
         corrupted = true;
       }
       initialized = true;
+      revision += 1;
       if (corrupted) {
         await persist();
       }
@@ -192,18 +265,23 @@ export function createPersistentOutbox({
         return { accepted: false, reason: 'invalid' };
       }
       records.set(message.id, { wireMessage, destinationGatewayId, attempts: 0, nextAttemptAt: now });
+      revision += 1;
       await persist();
       return { accepted: true };
     },
 
-    due(now, rideId): readonly PersistentOutboxRecord[] {
+    due(now, rideId, origin): readonly PersistentOutboxRecord[] {
       requireInitialized();
       const due: PersistentOutboxRecord[] = [];
+      const matches = scopeMatcher(rideId, origin);
+      if (matches === null) {
+        return Object.freeze(due);
+      }
       for (const record of records.values()) {
         const decoded = decode(record);
         if (
           decoded &&
-          (rideId === undefined || decoded.message.rideId === rideId) &&
+          matches(decoded.message) &&
           !isRideMessageExpired(decoded.message, now) &&
           record.nextAttemptAt <= now
         ) {
@@ -219,16 +297,52 @@ export function createPersistentOutbox({
       return Object.freeze(due);
     },
 
-    nextAttemptAt(rideId): number | undefined {
+    nextAttemptAt(rideId, origin): number | undefined {
       requireInitialized();
       let next: number | undefined;
+      const matches = scopeMatcher(rideId, origin);
+      if (matches === null) {
+        return undefined;
+      }
       for (const record of records.values()) {
-        if (rideId !== undefined && decode(record)?.message.rideId !== rideId) {
-          continue;
+        if (rideId !== undefined || origin !== undefined) {
+          const decoded = decode(record);
+          if (!decoded || !matches(decoded.message)) {
+            continue;
+          }
         }
         next = next === undefined ? record.nextAttemptAt : Math.min(next, record.nextAttemptAt);
       }
       return next;
+    },
+
+    snapshot(): PersistentOutboxSnapshot {
+      requireInitialized();
+      const entries: PersistentOutboxSnapshotRecord[] = [];
+      let unreadable = 0;
+      for (const record of records.values()) {
+        const decoded = decode(record);
+        if (!decoded) {
+          unreadable += 1;
+          continue;
+        }
+        entries.push(
+          Object.freeze({
+            messageId: decoded.message.id,
+            rideId: decoded.message.rideId,
+            originId: decoded.message.originId,
+            expiresAt: decoded.message.expiresAt,
+            attempts: record.attempts,
+            nextAttemptAt: record.nextAttemptAt,
+          }),
+        );
+      }
+      return Object.freeze({
+        kind: 'complete_outbox_snapshot',
+        revision,
+        records: Object.freeze(entries),
+        unreadable,
+      });
     },
 
     originIdForRide(rideId): string | undefined {
@@ -248,6 +362,7 @@ export function createPersistentOutbox({
       if (!record) {
         return { state: 'missing' };
       }
+      revision += 1;
       const decoded = decode(record);
       if (!decoded || isRideMessageExpired(decoded.message, now)) {
         records.delete(messageId);
@@ -276,6 +391,7 @@ export function createPersistentOutbox({
       requireInitialized();
       const removed = records.delete(messageId);
       if (removed) {
+        revision += 1;
         await persist();
       }
       return removed;
@@ -292,6 +408,7 @@ export function createPersistentOutbox({
         }
       }
       if (expired.length > 0) {
+        revision += 1;
         await persist();
       }
       return Object.freeze(expired);
@@ -299,6 +416,10 @@ export function createPersistentOutbox({
 
     get size(): number {
       return records.size;
+    },
+
+    get revision(): number {
+      return revision;
     },
   };
 }
