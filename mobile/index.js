@@ -19,4 +19,10 @@ import { name as appName } from './app.json';
 
 
 
-AppRegistry.registerComponent(appName, () => App);
+// Debug builds only: adds the native signer diagnostics to the dev menu. Metro folds `__DEV__` to
+// false in release bundles and drops this branch, so the harness is not part of a release bundle.
+const Root = __DEV__
+  ? require('./src/debug/withSignerDiagnostics').withSignerDiagnostics(App)
+  : App;
+
+AppRegistry.registerComponent(appName, () => Root);
