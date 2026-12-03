@@ -23,10 +23,13 @@
  *     identity are RETAINED (`retained`), not discarded; expired ones are left to
  *     `PersistentOutbox.expire`, which already owns removal.
  *   - Only records owned by the bound identity are `deliverable`, and only while it is bound.
- *   - A blocked, replaced or revoked binding grants no authenticated-routing eligibility, and
- *     late results captured under an older binding are refused. A binding is built only from a
- *     reconciliation this module produced; the ride and session it covers come from the verified
- *     credential, never from the caller.
+ *   - The credential is cryptographically verified INSIDE the reconciler (the project's
+ *     `createRideCredentialVerifier`, built from independently trusted ride, session and issuer
+ *     keys); no caller-supplied verification result is accepted.
+ *   - A blocked, replaced, revoked or EXPIRED binding grants no authenticated-routing eligibility,
+ *     and late results captured under an older binding are refused. A binding is built only from
+ *     a reconciliation this module produced; the ride and session it covers are the trusted
+ *     expectations, and its expiry is the verified credential's, enforced on every admission.
  *   - An identity release is NEVER authorized here (see `planRideTermination`): the outbox has no
  *     complete read-only enumeration, so absence of pending messages cannot be proven.
  *   - Decisions carry only ids that are already non-secret protocol identifiers (message ids,
@@ -36,13 +39,11 @@
 import type { PersistentOutboxRecord } from './persistentOutbox';
 import { decodeBase64Url, isUint8Array } from './protocol/base64url';
 import {
-  RIDE_CREDENTIAL_MAX_LIFETIME_MS,
-  RIDE_CREDENTIAL_NOT_BEFORE_TOLERANCE_MS,
-  RIDE_CREDENTIAL_PUBLIC_KEY_BYTES,
-  isCanonicalRideNodeId,
+  createRideCredentialVerifier,
   isCanonicalRideSessionId,
-  isValidRideCredentialRideId,
-  type RideCredential,
+  type RideCredentialRejection,
+  type RideCredentialTrustedKey,
+  type RideCredentialVerifierOptions,
 } from './protocol/rideCredential';
 import { LinkSignerError, type LinkSigner } from './linkSigner';
 
@@ -122,6 +123,11 @@ export type ProvisioningIntent = 'new_session' | 'resume';
 
 export type BlockReason =
   | 'invalid_input'
+  | 'credential_wrong_ride'
+  | 'credential_wrong_session'
+  | 'credential_untrusted_issuer'
+  | 'credential_invalid'
+  | 'credential_signature_invalid'
   | 'credential_expired'
   | 'credential_not_yet_valid'
   | 'identity_missing'
@@ -203,41 +209,8 @@ export interface Reconciliation {
   readonly otherRide: number;
 }
 
-/**
- * The ride/session/node a BOUND reconciliation was computed for, kept outside the result object so
- * that it never appears in serialized or logged output. Only reconciliations produced by
- * `reconcileRideIdentity` are in it: a hand-built or copied object has no scope and cannot bind.
- */
-const verifiedScopes = new WeakMap<object, BindingScope>();
-
 const ids = (list: readonly string[]): readonly string[] =>
   Object.freeze(list.slice());
-
-function credentialShapeOk(credential: RideCredential): Uint8Array | null {
-  try {
-    if (
-      typeof credential !== 'object' ||
-      credential === null ||
-      !isValidRideCredentialRideId(credential.rideId) ||
-      !isCanonicalRideSessionId(credential.sessionId) ||
-      !isCanonicalRideNodeId(credential.nodeId) ||
-      typeof credential.pub !== 'string' ||
-      !Number.isSafeInteger(credential.issuedAt) ||
-      !Number.isSafeInteger(credential.expiresAt) ||
-      credential.expiresAt <= credential.issuedAt ||
-      credential.expiresAt - credential.issuedAt >
-        RIDE_CREDENTIAL_MAX_LIFETIME_MS
-    ) {
-      return null;
-    }
-    const pub = decodeBase64Url(credential.pub);
-    return pub !== null && pub.length === RIDE_CREDENTIAL_PUBLIC_KEY_BYTES
-      ? pub
-      : null;
-  } catch {
-    return null;
-  }
-}
 
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => {
   if (a.length !== b.length) {
@@ -250,99 +223,307 @@ const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => {
   return diff === 0;
 };
 
+const REJECTION_REASON: Readonly<Record<RideCredentialRejection, BlockReason>> =
+  Object.freeze({
+    invalid: 'invalid_input',
+    wrong_ride: 'credential_wrong_ride',
+    wrong_session: 'credential_wrong_session',
+    unknown_key: 'credential_untrusted_issuer',
+    node_id_mismatch: 'credential_invalid',
+    not_yet_valid: 'credential_not_yet_valid',
+    expired: 'credential_expired',
+    bad_signature: 'credential_signature_invalid',
+  });
+
 /**
- * Reconciles the (already verified) ride credential with the native identity and the outbox
- * entries. The credential must have been verified elsewhere (`createRideCredentialVerifier`); this
- * only compares it with what the Keystore holds.
+ * Trusted configuration of one ride session's reconciler. `rideId`, `sessionId` and `keys` are the
+ * INDEPENDENTLY trusted expectations (what this device joined, and the backend verification keys),
+ * never values read from the credential being checked. The credential verifier is built from them
+ * inside the reconciler, so a caller can neither supply a verification result nor substitute a
+ * verifier: the only way to obtain a bound reconciliation is to present a credential that the
+ * project's `createRideCredentialVerifier` accepts for exactly this ride and session.
+ *
+ * `verifySignature` and `sha256` are the same injected cryptographic primitives the verifier
+ * requires (see `RideCredentialVerifierOptions`); they are the root of trust and are not
+ * validated further here. `clock` is wall-clock epoch milliseconds (the unit of `issuedAt`,
+ * `expiresAt` and message expiry).
  */
-export function reconcileRideIdentity(input: {
-  readonly credential: RideCredential;
-  readonly probe: IdentityProbe;
-  readonly outbox: readonly OutboxEntryView[];
-  readonly now: number;
-}): Reconciliation {
-  const { credential, probe, outbox, now } = input;
-  const entries = Array.isArray(outbox) ? outbox : [];
-  const pub = credentialShapeOk(credential);
+export interface RideIdentityReconcilerOptions {
+  readonly rideId: string;
+  readonly sessionId: string;
+  readonly keys: ReadonlyMap<string, RideCredentialTrustedKey>;
+  readonly verifySignature: RideCredentialVerifierOptions['verifySignature'];
+  readonly sha256: RideCredentialVerifierOptions['sha256'];
+  readonly clock: () => number;
+}
 
-  let reason: BlockReason | null = null;
-  let recovery: Reconciliation['recovery'] = 'none';
-  if (pub === null || !Number.isFinite(now)) {
-    reason = 'invalid_input';
-    recovery = 'explicit';
-  } else if (
-    now <
-    credential.issuedAt - RIDE_CREDENTIAL_NOT_BEFORE_TOLERANCE_MS
+export interface RideIdentityReconciler {
+  /**
+   * Verifies the credential (issuer, ride, session, node id, validity window, signature), then
+   * compares it with the native identity and classifies the outbox entries. NEVER throws, whatever
+   * the runtime input: a malformed input object, probe or outbox entry, a hostile getter, an
+   * unusable clock or any internal failure yields a blocked, sanitized `invalid_input` result that
+   * grants nothing. (A legitimately unavailable Keystore is the distinct `identity_unavailable`.)
+   */
+  reconcile(input: {
+    /** Untrusted: the raw credential value as received. Verified here, never taken on trust. */
+    readonly credential: unknown;
+    readonly probe: IdentityProbe;
+    readonly outbox: readonly OutboxEntryView[];
+  }): Reconciliation;
+  /**
+   * A binding guard OWNED by this reconciler. It uses this reconciler's clock and accepts only
+   * reconciliations this reconciler produced, so reconciliation and admission cannot disagree about
+   * whether a credential has expired. A shared clock prevents that configuration disagreement; it
+   * does not make the device wall clock tamper-proof. Each call returns an independent guard.
+   */
+  createBindingGuard(): RideIdentityBindingGuard;
+}
+
+/** Structural copy of a probe, or null if it is malformed. Each field is read exactly once. */
+function readProbe(value: unknown): IdentityProbe | null {
+  if (typeof value !== 'object' || value === null) {
+    return null;
+  }
+  const probe = value as Record<string, unknown>;
+  const kind = probe.kind;
+  if (kind === 'absent' || kind === 'broken' || kind === 'unavailable') {
+    return Object.freeze({ kind });
+  }
+  if (kind === 'present') {
+    const { sessionId, nodeId, publicKey } = probe;
+    if (
+      typeof sessionId !== 'string' ||
+      typeof nodeId !== 'string' ||
+      !isUint8Array(publicKey)
+    ) {
+      return null;
+    }
+    return Object.freeze({
+      kind: 'present',
+      sessionId,
+      nodeId,
+      publicKey: Uint8Array.from(publicKey),
+    });
+  }
+  return null;
+}
+
+/** Structural copy of one outbox entry, or null if it is malformed. */
+function readEntry(value: unknown): OutboxEntryView | null {
+  if (typeof value !== 'object' || value === null) {
+    return null;
+  }
+  const entry = value as Record<string, unknown>;
+  const { messageId, rideId, originId, expiresAt } = entry;
+  if (
+    typeof messageId !== 'string' ||
+    typeof rideId !== 'string' ||
+    typeof originId !== 'string' ||
+    typeof expiresAt !== 'number' ||
+    Number.isNaN(expiresAt)
   ) {
-    // Same window as the credential verifier: [issuedAt - tolerance, expiresAt).
-    reason = 'credential_not_yet_valid';
-    recovery = 'retry';
-  } else if (now >= credential.expiresAt) {
-    reason = 'credential_expired';
-    recovery = 'explicit';
-  } else if (probe.kind === 'unavailable') {
-    reason = 'identity_unavailable';
-    recovery = 'retry';
-  } else if (probe.kind === 'broken') {
-    reason = 'identity_broken';
-    recovery = 'explicit';
-  } else if (probe.kind === 'absent') {
-    reason = 'identity_missing';
-    recovery = 'explicit';
-  } else if (probe.kind === 'present') {
-    if (probe.sessionId !== credential.sessionId) {
-      reason = 'session_mismatch';
-    } else if (probe.nodeId !== credential.nodeId) {
-      reason = 'node_mismatch';
-    } else if (!sameBytes(probe.publicKey, pub as Uint8Array)) {
-      reason = 'key_mismatch';
-    }
-    recovery = reason === null ? 'none' : 'explicit';
-  } else {
-    reason = 'invalid_input';
-    recovery = 'explicit';
+    return null;
   }
+  return Object.freeze({ messageId, rideId, originId, expiresAt });
+}
 
-  const bound = reason === null;
-  const deliverable: string[] = [];
-  const retained: string[] = [];
-  const expired: string[] = [];
-  let otherRide = 0;
-  // An unusable credential names no ride: nothing can be attributed, so everything is retained.
-  const rideId = pub === null ? null : credential.rideId;
-  for (const entry of entries) {
-    if (rideId !== null && entry.rideId !== rideId) {
-      otherRide += 1;
-    } else if (Number.isFinite(now) && now >= entry.expiresAt) {
-      expired.push(entry.messageId);
-    } else if (bound && entry.originId === credential.nodeId) {
-      deliverable.push(entry.messageId);
-    } else {
-      retained.push(entry.messageId);
-    }
-  }
-  const result: Reconciliation = Object.freeze({
-    status: bound ? 'bound' : 'blocked',
+const blockedResult = (
+  reason: BlockReason,
+  recovery: Reconciliation['recovery'],
+  lists: {
+    retained?: readonly string[];
+    expired?: readonly string[];
+    otherRide?: number;
+  } = {},
+): Reconciliation =>
+  Object.freeze({
+    status: 'blocked',
     reason,
     recovery,
-    authenticatedRoutingEligible: bound,
-    localNodeId: bound ? credential.nodeId : null,
-    deliverable: ids(deliverable),
-    retained: ids(retained),
-    expired: ids(expired),
-    otherRide,
+    authenticatedRoutingEligible: false,
+    localNodeId: null,
+    deliverable: ids([]),
+    retained: ids(lists.retained ?? []),
+    expired: ids(lists.expired ?? []),
+    otherRide: lists.otherRide ?? 0,
   });
-  if (bound) {
-    verifiedScopes.set(
-      result,
-      Object.freeze({
-        rideId: credential.rideId,
-        sessionId: credential.sessionId,
-        nodeId: credential.nodeId,
-      }),
-    );
+
+export function createRideIdentityReconciler(
+  options: RideIdentityReconcilerOptions,
+): RideIdentityReconciler {
+  if (typeof options !== 'object' || options === null) {
+    throw new TypeError('A ride identity reconciler needs options');
   }
-  return result;
+  const { rideId, sessionId, keys, verifySignature, sha256, clock } = options;
+  if (typeof clock !== 'function') {
+    throw new TypeError('A ride identity reconciler needs a clock');
+  }
+  // Throws TypeError for an invalid ride, session, key set or primitive: misconfiguration is
+  // loud, never a silent fallback.
+  const verifier = createRideCredentialVerifier({
+    rideId,
+    sessionId,
+    keys,
+    verifySignature,
+    sha256,
+  });
+
+  /**
+   * What each BOUND reconciliation of THIS reconciler was computed for. Private to this reconciler
+   * and its guards: a reconciliation from anywhere else (another reconciler, a copy, a hand-built
+   * object) has no scope here and cannot bind. Nothing in it appears in any result.
+   */
+  const scopes = new WeakMap<object, BindingScope>();
+
+  const sampleClock = (): number | null => {
+    try {
+      const sampled = clock();
+      return typeof sampled === 'number' && Number.isFinite(sampled)
+        ? sampled
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  function reconcileChecked(input: unknown): Reconciliation {
+    if (typeof input !== 'object' || input === null) {
+      return blockedResult('invalid_input', 'explicit');
+    }
+    const fields = input as Record<string, unknown>;
+    const credential = fields.credential;
+    const probe = readProbe(fields.probe);
+    const rawOutbox = fields.outbox;
+
+    // Outbox: well-formed entries are classified; any malformed entry blocks the whole result.
+    const entries: OutboxEntryView[] = [];
+    let outboxMalformed = !Array.isArray(rawOutbox);
+    if (Array.isArray(rawOutbox)) {
+      for (const raw of rawOutbox) {
+        const entry = readEntry(raw);
+        if (entry === null) {
+          outboxMalformed = true;
+        } else {
+          entries.push(entry);
+        }
+      }
+    }
+
+    const now = sampleClock();
+    let reason: BlockReason | null = null;
+    let recovery: Reconciliation['recovery'] = 'none';
+    let verified: {
+      nodeId: string;
+      pub: Uint8Array;
+      expiresAt: number;
+    } | null = null;
+
+    if (now === null) {
+      reason = 'invalid_input';
+      recovery = 'retry';
+    } else if (probe === null || outboxMalformed) {
+      reason = 'invalid_input';
+      recovery = 'explicit';
+    } else {
+      const outcome = verifier.verify(credential, now);
+      if (outcome.ok !== true) {
+        reason = REJECTION_REASON[outcome.reason] ?? 'invalid_input';
+        recovery = reason === 'credential_not_yet_valid' ? 'retry' : 'explicit';
+      } else {
+        const c = outcome.credential; // frozen copy produced by the verifier
+        const pub = decodeBase64Url(c.pub);
+        if (pub === null) {
+          reason = 'invalid_input';
+          recovery = 'explicit';
+        } else {
+          verified = { nodeId: c.nodeId, pub, expiresAt: c.expiresAt };
+        }
+      }
+    }
+
+    if (verified !== null && probe !== null) {
+      if (probe.kind === 'unavailable') {
+        reason = 'identity_unavailable';
+        recovery = 'retry';
+      } else if (probe.kind === 'broken') {
+        reason = 'identity_broken';
+        recovery = 'explicit';
+      } else if (probe.kind === 'absent') {
+        reason = 'identity_missing';
+        recovery = 'explicit';
+      } else {
+        // The verifier already proved credential.sessionId === the expected session.
+        if (probe.sessionId !== sessionId) {
+          reason = 'session_mismatch';
+        } else if (probe.nodeId !== verified.nodeId) {
+          reason = 'node_mismatch';
+        } else if (!sameBytes(probe.publicKey, verified.pub)) {
+          reason = 'key_mismatch';
+        }
+        recovery = reason === null ? 'none' : 'explicit';
+      }
+    }
+
+    const ownerNodeId =
+      reason === null && verified !== null && now !== null
+        ? verified.nodeId
+        : null;
+    const deliverable: string[] = [];
+    const retained: string[] = [];
+    const expired: string[] = [];
+    let otherRide = 0;
+    for (const entry of entries) {
+      // The ride is the trusted expectation, so classification works for any blocked result.
+      if (entry.rideId !== rideId) {
+        otherRide += 1;
+      } else if (now !== null && now >= entry.expiresAt) {
+        expired.push(entry.messageId);
+      } else if (ownerNodeId !== null && entry.originId === ownerNodeId) {
+        deliverable.push(entry.messageId);
+      } else {
+        retained.push(entry.messageId);
+      }
+    }
+    const result: Reconciliation = Object.freeze({
+      status: ownerNodeId !== null ? 'bound' : 'blocked',
+      reason,
+      recovery,
+      authenticatedRoutingEligible: ownerNodeId !== null,
+      localNodeId: ownerNodeId,
+      deliverable: ids(deliverable),
+      retained: ids(retained),
+      expired: ids(expired),
+      otherRide,
+    });
+    if (verified !== null && ownerNodeId !== null) {
+      scopes.set(
+        result,
+        Object.freeze({
+          rideId,
+          sessionId,
+          nodeId: verified.nodeId,
+          expiresAt: verified.expiresAt,
+        }),
+      );
+    }
+    return result;
+  }
+
+  const reconciler: RideIdentityReconciler = {
+    reconcile(input): Reconciliation {
+      try {
+        return reconcileChecked(input);
+      } catch {
+        // Hostile getters, proxies or any unexpected failure: sanitized, grants nothing.
+        return blockedResult('invalid_input', 'explicit');
+      }
+    },
+    createBindingGuard(): RideIdentityBindingGuard {
+      return createBindingGuard(sampleClock, scopes);
+    },
+  };
+  return Object.freeze(reconciler);
 }
 
 // ---- termination ------------------------------------------------------------------------------
@@ -400,6 +581,8 @@ interface BindingScope {
   readonly rideId: string;
   readonly sessionId: string;
   readonly nodeId: string;
+  /** The verified credential's expiry (epoch ms): admission is refused at and after it. */
+  readonly expiresAt: number;
 }
 
 declare const bindingTokenBrand: unique symbol;
@@ -434,6 +617,8 @@ export type AdmitResult =
         | 'invalid_event'
         | 'stale_binding'
         | 'not_bound'
+        | 'clock_unavailable'
+        | 'credential_expired'
         | 'wrong_ride'
         | 'missing_ownership'
         | 'wrong_origin';
@@ -441,7 +626,7 @@ export type AdmitResult =
 
 export interface RideIdentityBindingGuard {
   /**
-   * Binds ONLY a `bound` reconciliation produced by `reconcileRideIdentity`; the ride, session and
+   * Binds ONLY a `bound` reconciliation produced by the reconciler that owns this guard; the ride, session and
    * node come from that reconciliation's verified credential. A blocked, hand-built or copied
    * reconciliation (or any previous binding) only revokes. Returns the new token, or null.
    */
@@ -451,14 +636,37 @@ export interface RideIdentityBindingGuard {
   admit(token: BindingToken | null | undefined, event: GuardEvent): AdmitResult;
 }
 
-export function createRideIdentityBindingGuard(): RideIdentityBindingGuard {
-  let current: { token: BindingToken; scope: BindingScope } | null = null;
+/**
+ * The guard's behaviour, shared by every guard a reconciler creates. `sampleClock` is that
+ * reconciler's own clock (finite number or null) and `scopes` its private scope registry, so the
+ * guard and the reconciler cannot disagree about time or accept each other's foreign results.
+ *
+ * Expiry: `bind` refuses a credential that is already expired; every `admit` samples the clock and
+ * refuses at and after `expiresAt` (half-open, like the credential verifier), dropping the binding
+ * for good. A clock that throws or returns anything but a finite number fails closed.
+ *
+ * Rollback: each binding keeps its OWN high-water mark (the largest time it has seen), and an
+ * admission never uses an earlier time within that binding. A new successful bind starts a new
+ * binding whose mark is the time read at that moment, so an old binding's mark (for example one
+ * poisoned by a single bogus clock reading) cannot block a legitimate new binding. A failed bind
+ * establishes nothing and revokes the active binding; it never raises or lowers any mark.
+ */
+function createBindingGuard(
+  sampleClock: () => number | null,
+  scopes: WeakMap<object, BindingScope>,
+): RideIdentityBindingGuard {
+  let current: {
+    token: BindingToken;
+    scope: BindingScope;
+    highWater: number;
+  } | null = null;
+
   return {
     bind(reconciliation) {
       current = null;
       const scope =
         typeof reconciliation === 'object' && reconciliation !== null
-          ? verifiedScopes.get(reconciliation)
+          ? scopes.get(reconciliation)
           : undefined;
       if (
         scope === undefined ||
@@ -467,8 +675,12 @@ export function createRideIdentityBindingGuard(): RideIdentityBindingGuard {
       ) {
         return null;
       }
+      const now = sampleClock();
+      if (now === null || now >= scope.expiresAt) {
+        return null; // already expired (or no trustworthy time): nothing to bind
+      }
       const token = Object.freeze({}) as BindingToken;
-      current = { token, scope };
+      current = { token, scope, highWater: now };
       return token;
     },
     revoke() {
@@ -480,6 +692,16 @@ export function createRideIdentityBindingGuard(): RideIdentityBindingGuard {
       }
       if (token !== current.token) {
         return { admitted: false, reason: 'stale_binding' };
+      }
+      const sampled = sampleClock();
+      if (sampled === null) {
+        return { admitted: false, reason: 'clock_unavailable' };
+      }
+      const now = Math.max(current.highWater, sampled);
+      current.highWater = now;
+      if (now >= current.scope.expiresAt) {
+        current = null; // expired for good: this token can never be admitted again
+        return { admitted: false, reason: 'credential_expired' };
       }
       if (
         typeof event !== 'object' ||
