@@ -96,6 +96,11 @@ export interface DiagnosticCheck {
   readonly name: string;
   /** null: the check could not run. */
   readonly ok: boolean | null;
+  /**
+   * Coverage note only: never counted as passed, failed or skipped, so it cannot change the
+   * status. Use it for coverage this harness cannot exercise (and says so), with `ok: null`.
+   */
+  readonly informational?: boolean;
   /** Fixed text, error codes, numbers or shortened ids only. */
   readonly note?: string;
 }
@@ -266,7 +271,13 @@ export function formatResult(result: DiagnosticResult): string {
     `[${result.status}] ${DIAGNOSTIC_TITLES[result.id]}: ${result.summary}`,
   ];
   for (const check of result.checks) {
-    const mark = check.ok === null ? 'SKIP' : check.ok ? 'PASS' : 'FAIL';
+    const mark = check.informational
+      ? 'INFO'
+      : check.ok === null
+      ? 'SKIP'
+      : check.ok
+      ? 'PASS'
+      : 'FAIL';
     lines.push(
       `  ${mark} ${check.name}${check.note ? ` (${check.note})` : ''}`,
     );
@@ -289,23 +300,27 @@ export function createNativeSignerHarness(
     checks: DiagnosticCheck[],
     options: { notRunWhenNothingRan?: boolean; metrics?: LatencyMetrics } = {},
   ): DiagnosticResult => {
-    const failed = checks.filter(c => c.ok === false);
-    const ran = checks.filter(c => c.ok !== null);
-    const skipped = checks.length - ran.length;
+    // Only mandatory checks decide the status. Informational ones are listed, never counted.
+    const mandatory = checks.filter(c => c.informational !== true);
+    const informational = checks.length - mandatory.length;
+    const failed = mandatory.filter(c => c.ok === false);
+    const ran = mandatory.filter(c => c.ok !== null);
+    const skipped = mandatory.length - ran.length;
+    const info = informational > 0 ? `; ${informational} informational` : '';
     let status: DiagnosticStatus;
     let summary: string;
     if (failed.length > 0) {
       status = 'FAIL';
-      summary = `${failed.length} of ${checks.length} checks failed`;
+      summary = `${failed.length} of ${mandatory.length} checks failed${info}`;
     } else if (ran.length === 0) {
       status = 'NOT_RUN';
-      summary = 'Nothing could run';
+      summary = `Nothing could run${info}`;
     } else if (skipped > 0) {
       status = 'NOT_RUN';
-      summary = `${ran.length} checks passed, ${skipped} could not run`;
+      summary = `${ran.length} checks passed, ${skipped} could not run${info}`;
     } else {
       status = 'PASS';
-      summary = `${ran.length} of ${checks.length} checks passed`;
+      summary = `${ran.length} of ${mandatory.length} checks passed${info}`;
     }
     const result: DiagnosticResult = Object.freeze({
       id,
@@ -586,6 +601,16 @@ export function createNativeSignerHarness(
         { name: 'Unused random session id', ok: true },
       ];
       const first = await signer.ensureIdentity(sessionId);
+      if (!first.created) {
+        // Something already lived under this id: it is not ours. Never record it, so cleanup can
+        // never release it, and never touch it again.
+        checks.push({
+          name: 'First ensureIdentity created the key',
+          ok: false,
+          note: 'an identity already existed: not recorded, not owned',
+        });
+        return finish('identity', checks);
+      }
       // The record is written at once, so a failure below still leaves the test identity releasable.
       await store.write(
         JSON.stringify({
@@ -813,7 +838,8 @@ export function createNativeSignerHarness(
       checks.push({
         name: 'Native-level invalid_argument',
         ok: null,
-        note: 'unreachable through the adapter, which validates first',
+        informational: true,
+        note: 'not exercised: unreachable through the adapter, which validates first',
       });
       return finish('errors', checks);
     });

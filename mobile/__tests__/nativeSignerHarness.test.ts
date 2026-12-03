@@ -396,6 +396,77 @@ describe('B. test identity creation and reuse', () => {
     expect(second.keystore.keys.get(taken)).toBe(before);
   });
 
+  describe('only an identity the harness created is ever recorded (created === true)', () => {
+    /** Native reports an identity already present although the pre-checks saw none (a race). */
+    async function unownedIdentityRig() {
+      const probe = rig({ seed: 5 });
+      await probe.harness.createTestIdentity();
+      const contested = probe.keystore.calls.ensure[0]; // the id seed 5 will pick first
+      const r = rig({ seed: 5 });
+      await r.keystore.native.ensureIdentity(contested); // someone else's identity lives there
+      const original = r.keystore.keys.get(contested);
+      // The pre-checks cannot see it: lookup says absent and the inventory is empty.
+      r.keystore.native.getIdentity = async () => null;
+      r.keystore.native.listIdentities = async () => [];
+      r.keystore.calls.ensure.length = 0;
+      return { ...r, contested, original };
+    }
+
+    it('fails safely, records nothing and leaves the existing identity untouched', async () => {
+      const { harness, keystore, store, contested, original } =
+        await unownedIdentityRig();
+      const result = await harness.createTestIdentity();
+      expect(result.status).toBe('FAIL');
+      expect(
+        result.checks.find(
+          c => c.name === 'First ensureIdentity created the key',
+        ),
+      ).toEqual({
+        name: 'First ensureIdentity created the key',
+        ok: false,
+        note: 'an identity already existed: not recorded, not owned',
+      });
+      expect(keystore.calls.ensure).toEqual([contested]); // exactly one call, no second ensure
+      expect(store.raw()).toBeNull(); // no ownership claim
+      expect(await harness.testIdentity()).toBeNull();
+      expect(keystore.calls.release).toHaveLength(0);
+      expect(keystore.keys.get(contested)).toBe(original);
+      expect(dump(result)).not.toContain(contested);
+    });
+
+    it('cleanup afterwards cannot release the unowned identity', async () => {
+      const { harness, keystore, contested, original } =
+        await unownedIdentityRig();
+      await harness.createTestIdentity();
+      const release = await harness.releaseTestIdentity(RELEASE_CONFIRMATION);
+      expect(release.status).toBe('NOT_RUN'); // no record: nothing to release
+      expect(keystore.calls.release).toHaveLength(0);
+      expect(keystore.keys.get(contested)).toBe(original);
+      // Other actions have no record to act on either.
+      expect((await harness.signAndVerify()).status).toBe('NOT_RUN');
+      expect((await harness.verifyAfterRestart()).status).toBe('NOT_RUN');
+      expect(keystore.calls.sign).toHaveLength(0);
+    });
+
+    it('does not overwrite an existing diagnostic record', async () => {
+      const r = rig();
+      await r.harness.createTestIdentity();
+      const recorded = r.store.raw();
+      r.keystore.native.getIdentity = async () => null;
+      r.keystore.native.listIdentities = async () => [];
+      const again = await r.harness.createTestIdentity();
+      expect(again.status).toBe('NOT_RUN');
+      expect(r.store.raw()).toBe(recorded);
+    });
+
+    it('the normal created-then-reused flow still records and passes', async () => {
+      const { harness, keystore, store } = rig();
+      expect((await harness.createTestIdentity()).status).toBe('PASS');
+      expect(keystore.calls.ensure).toHaveLength(2);
+      expect(store.raw()).not.toBeNull();
+    });
+  });
+
   it('refuses to create a second test identity while one is recorded', async () => {
     const { harness, keystore } = rig();
     await harness.createTestIdentity();
@@ -500,8 +571,22 @@ describe('E. error mapping', () => {
     const { harness, keystore } = rig();
     await harness.createTestIdentity();
     const result = await harness.checkErrorMapping();
-    expect(result.status).toBe('NOT_RUN'); // native-level invalid_argument is reported as unreachable
+    expect(result.status).toBe('PASS'); // every mandatory case ran and matched
     expect(result.checks.filter(c => c.ok === false)).toEqual([]);
+    // The one coverage gap is informational: listed honestly, never counted as run or skipped.
+    const optional = result.checks.filter(c => c.informational === true);
+    expect(optional).toEqual([
+      {
+        name: 'Native-level invalid_argument',
+        ok: null,
+        informational: true,
+        note: 'not exercised: unreachable through the adapter, which validates first',
+      },
+    ]);
+    expect(result.summary).toBe('8 of 8 checks passed; 1 informational');
+    expect(formatResult(result)).toContain(
+      'INFO Native-level invalid_argument',
+    );
     expect(
       result.checks.filter(c => c.ok === true).length,
     ).toBeGreaterThanOrEqual(8);
@@ -517,7 +602,11 @@ describe('E. error mapping', () => {
   it('without a test identity still runs the independent cases and says what was skipped', async () => {
     const { harness, keystore } = rig();
     const result = await harness.checkErrorMapping();
+    // Mandatory identity cases could not run, so this must not read as PASS.
     expect(result.status).toBe('NOT_RUN');
+    expect(result.summary).toBe(
+      '3 checks passed, 5 could not run; 1 informational',
+    );
     expect(result.checks.filter(c => c.ok === null).length).toBeGreaterThan(0);
     expect(result.checks.filter(c => c.ok === false)).toEqual([]);
     expect(keystore.keys.size).toBe(0); // probing an unknown session created nothing
@@ -533,6 +622,31 @@ describe('E. error mapping', () => {
         ? Promise.resolve('A'.repeat(86))
         : original(s, stage, statement);
     expect((await harness.checkErrorMapping()).status).toBe('FAIL');
+  });
+
+  it('a real mandatory failure still FAILs, and the informational note does not hide it', async () => {
+    const { harness, keystore } = rig();
+    await harness.createTestIdentity();
+    const original = keystore.native.signLinkAuthStatement;
+    keystore.native.signLinkAuthStatement = (s, stage, statement) =>
+      statement.startsWith(' ')
+        ? Promise.resolve('A'.repeat(86))
+        : original(s, stage, statement);
+    const result = await harness.checkErrorMapping();
+    expect(result.status).toBe('FAIL');
+    expect(result.summary).toContain('failed');
+    expect(result.summary).toContain('1 informational');
+    expect(
+      result.checks.some(c => c.informational === true && c.ok === null),
+    ).toBe(true);
+  });
+
+  it('informational notes are sanitized like every other check', async () => {
+    const { harness } = rig();
+    await harness.createTestIdentity();
+    const text = formatResult(await harness.checkErrorMapping());
+    expect(text).toContain('INFO Native-level invalid_argument (not exercised');
+    expect(text).not.toContain(SECRET_MESSAGE);
   });
 
   it('fails when a refused release actually removed the identity', async () => {

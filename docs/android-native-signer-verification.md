@@ -152,8 +152,10 @@ Run in this exact order. Record PASS / FAIL for each, the phone model, Android v
    4. Press **D. Check after restart**. Expect the same shortened identity and a successful signature.
    A Metro reload (R, R) is **not** a restart test: the harness cannot tell it from a real restart,
    so always force-stop.
-5. **E. Error mapping**: all cases match their expected codes. One line says native-level
-   `invalid_argument` is unreachable through the adapter; that is expected (shown as a skipped check).
+5. **E. Error mapping**: expect **PASS** when all eight mandatory cases match their expected codes.
+   One extra `INFO` line says native-level `invalid_argument` was *not exercised* (it is unreachable
+   through the adapter, which validates first); it is informational and does not affect PASS / FAIL.
+   If the test identity from step 2 is missing, E shows NOT RUN, not PASS.
 6. **G. Latency**: record p50 / p95 / max for the sequential and the queued (burst) runs. The
    authenticator's signer timeout is 5000 ms. One run on one phone is not representative of production.
 7. **F. Release test identity** (last, manual): tap the red button twice. Expect PASS and
